@@ -23,17 +23,38 @@ from loss import FMLoss
 from samplers import fm_euler_sampler
 
 from dataset import ImgVAELabelDataset
-from diffusers.models import AutoencoderKL
+from diffusers.models import AutoencoderKL, AutoencoderDC
 # import wandb_utils
 import wandb
 import math
 from torchvision.utils import make_grid
 from torchvision.transforms import Normalize
 
+# from preprocessing.encoders import load_autoencoder
+
 torch.set_num_threads(4)
 torch.set_num_interop_threads(1)
 logger = get_logger(__name__)
 
+def load_autoencoder(vae_name='mit-han-lab/dc-ae-f32c32-sana-1.0-diffusers', device=torch.device('cpu')):
+    import preprocessing.dnnlib as dnnlib
+    cache_dir = dnnlib.make_cache_dir_path('diffusers')
+    os.environ['HF_HUB_DISABLE_SYMLINKS_WARNING'] = '1'
+    os.environ['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'
+    os.environ['HF_HOME'] = cache_dir
+
+    import diffusers # pip install diffusers # pyright: ignore [reportMissingImports]
+    try:
+        # First try with local_files_only to avoid consulting tfhub metadata if the model is already in cache.
+        # AutoencoderDC is used as the base class for many AE/VAE models in diffusers.
+        vae = diffusers.models.AutoencoderDC.from_pretrained(
+            vae_name, cache_dir=cache_dir, local_files_only=True
+            )
+    except:
+        # Could not load the model from cache; try without local_files_only.
+        vae = diffusers.models.AutoencoderDC.from_pretrained(vae_name, cache_dir=cache_dir)
+    return vae.eval().requires_grad_(False).to(device)
+    
 
 def array2grid(x):
     nrow = round(math.sqrt(x.size(0)))
@@ -161,9 +182,13 @@ def main(args):
     if args.seed is not None:
         set_seed(args.seed + accelerator.process_index)
 
+    DC_AE_SCALE = 0.41407       
+    DC_AE_CHANNELS = 32         
+    DC_AE_DOWNSAMPLE = 32       
+
     # Create model:
-    assert args.resolution % 8 == 0, "Image size must be divisible by 8 (for the VAE encoder)."
-    latent_size = args.resolution // 8
+    assert args.resolution % DC_AE_DOWNSAMPLE == 0, f"Image size must be divisible by {DC_AE_DOWNSAMPLE} for the DC-AE VAE."
+    latent_size = args.resolution // DC_AE_DOWNSAMPLE # e.g., 256 // 32 = 8
     if args.proj_coeff > 0.:
         # load representation encoder
         import warnings
@@ -209,11 +234,11 @@ def main(args):
 
     model = model.to(device)
     ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-mse").to(device)
+    vae = load_autoencoder().to(device)
     requires_grad(ema, False)
 
-    latents_scale = torch.tensor([0.18215] * 4).view(1, 4, 1, 1).to(device)
-    latents_bias = torch.tensor([0.0] * 4).view(1, 4, 1, 1).to(device)
+    latents_scale = torch.tensor([DC_AE_SCALE] * DC_AE_CHANNELS).view(1, DC_AE_CHANNELS, 1, 1).to(device)
+    latents_bias = torch.tensor([0.0] * DC_AE_CHANNELS).view(1, DC_AE_CHANNELS, 1, 1).to(device)
 
     # create loss function
     loss_fn = FMLoss(
@@ -318,7 +343,7 @@ def main(args):
     sample_batch_size = 64 // accelerator.num_processes
     # Create sampling noise:
     ys = torch.randint(0, 1000, (sample_batch_size,), device=device)
-    xT = torch.randn((sample_batch_size, 4, latent_size, latent_size), device=device)
+    xT = torch.randn((sample_batch_size, DC_AE_CHANNELS, latent_size, latent_size), device=device)
     sampling_kwargs = dict(
         num_steps=16,
         cfg_scale=4.0,

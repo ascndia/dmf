@@ -2,7 +2,7 @@
 ninja
 packaging
 psutil
-flash_attn
+# flash_attn
 diffusers
 transformers
 timm

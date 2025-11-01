@@ -19,9 +19,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
-
-from .flash_attention_2_jvp import flash_attn_func as fa2_func
-from .flash_attention_3_jvp import flash_attn_func as fa3_func
+from timm.models.vision_transformer import Attention
+# from .flash_attention_2_jvp import flash_attn_func as fa2_func
+# from .flash_attention_3_jvp import flash_attn_func as fa3_func
 
 
 """Modulation operation for adaptive layer norm zero (adaLN-Zero)"""
@@ -82,76 +82,76 @@ class LabelEmbedder(nn.Module):
         return self.embedding_table(labels)
 
 
-"""attention operator"""
-def attn_op(q: Tensor, k: Tensor, v: Tensor, op: str = "base") -> Tensor:
-    """
-    op: ["default", "fa2", "fa3", "torch_sdpa"]
-        - default: base attention implementation
-        - fa2: flash attention v2 with jvp support
-        - fa3: flash attention v3 with jvp support
-        - torch_sdpa: PyTorch built-in scaled dot-product attention (no jvp support)
-    input: q, k, v (B, L, H, D)
-    output: (B, L, H, D)
-    """
-    if op == "fa2":
-        x = fa2_func(q, k, v)
-    elif op == "fa3":
-        x = fa3_func(q, k, v)
-    else:
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)  # change to (B, H, L, D)
-        if op == "torch_sdpa":
-            x = torch.nn.functional.scaled_dot_product_attention(
-                q, k, v,
-                dropout_p=0.0,  # No dropout for simplicity
-                is_causal=False  # Not causal for this example
-            )
-        elif op == "base":
-            scale = q.shape[-1] ** -0.5
-            q = q * scale
-            attn = q @ k.transpose(-2, -1)
-            attn = attn.softmax(dim=-1)  #- torch.max(attn, dim=-1, keepdim=True).values.detach()
-            x = attn @ v
-        x = x.transpose(1, 2)
-    return x
+# """attention operator"""
+# def attn_op(q: Tensor, k: Tensor, v: Tensor, op: str = "base") -> Tensor:
+#     """
+#     op: ["default", "fa2", "fa3", "torch_sdpa"]
+#         - default: base attention implementation
+#         - fa2: flash attention v2 with jvp support
+#         - fa3: flash attention v3 with jvp support
+#         - torch_sdpa: PyTorch built-in scaled dot-product attention (no jvp support)
+#     input: q, k, v (B, L, H, D)
+#     output: (B, L, H, D)
+#     """
+#     if op == "fa2":
+#         x = fa2_func(q, k, v)
+#     elif op == "fa3":
+#         x = fa3_func(q, k, v)
+#     else:
+#         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)  # change to (B, H, L, D)
+#         if op == "torch_sdpa":
+#             x = torch.nn.functional.scaled_dot_product_attention(
+#                 q, k, v,
+#                 dropout_p=0.0,  # No dropout for simplicity
+#                 is_causal=False  # Not causal for this example
+#             )
+#         elif op == "base":
+#             scale = q.shape[-1] ** -0.5
+#             q = q * scale
+#             attn = q @ k.transpose(-2, -1)
+#             attn = attn.softmax(dim=-1)  #- torch.max(attn, dim=-1, keepdim=True).values.detach()
+#             x = attn @ v
+#         x = x.transpose(1, 2)
+#     return x
 
 
-"""Custom Attention Layer"""
-class Attention(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int = 8,
-        qkv_bias: bool = False,
-        qk_norm: bool = False,
-        proj_bias: bool = True,
-        attn_func: str = "torch_sdpa",
-    ) -> None:
-        super().__init__()
-        assert dim % num_heads == 0, 'dim should be divisible by num_heads'
+# """Custom Attention Layer"""
+# class Attention(nn.Module):
+#     def __init__(
+#         self,
+#         dim: int,
+#         num_heads: int = 8,
+#         qkv_bias: bool = False,
+#         qk_norm: bool = False,
+#         proj_bias: bool = True,
+#         attn_func: str = "torch_sdpa",
+#     ) -> None:
+#         super().__init__()
+#         assert dim % num_heads == 0, 'dim should be divisible by num_heads'
 
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
-        self.q_norm = RMSNorm(self.head_dim) if qk_norm else nn.Identity()
-        self.k_norm = RMSNorm(self.head_dim) if qk_norm else nn.Identity()
-        self.proj = nn.Linear(dim, dim, bias=proj_bias)
-        self.attn = partial(attn_op, op=attn_func)
+#         self.num_heads = num_heads
+#         self.head_dim = dim // num_heads
+#         self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+#         self.q_norm = RMSNorm(self.head_dim) if qk_norm else nn.Identity()
+#         self.k_norm = RMSNorm(self.head_dim) if qk_norm else nn.Identity()
+#         self.proj = nn.Linear(dim, dim, bias=proj_bias)
+#         self.attn = partial(attn_op, op=attn_func)
 
-    # @torch.compile
-    def forward(self, x: torch.Tensor, rope=None) -> torch.Tensor:
-        B, L, C = x.shape
-        qkv = self.qkv(x).reshape(
-            B, L, 3, self.num_heads, self.head_dim
-            ).permute(2, 0, 1, 3, 4)
-        # shape (B, H, L, D)
-        q, k, v = qkv.unbind(0)
-        q, k = self.q_norm(q), self.k_norm(k)
-        if rope is not None:
-            q, k = rope(q), rope(k)
-        x = self.attn(q, k, v)
-        x = x.reshape(B, L, C)
-        x = self.proj(x)
-        return x
+#     # @torch.compile
+#     def forward(self, x: torch.Tensor, rope=None) -> torch.Tensor:
+#         B, L, C = x.shape
+#         qkv = self.qkv(x).reshape(
+#             B, L, 3, self.num_heads, self.head_dim
+#             ).permute(2, 0, 1, 3, 4)
+#         # shape (B, H, L, D)
+#         q, k, v = qkv.unbind(0)
+#         q, k = self.q_norm(q), self.k_norm(k)
+#         if rope is not None:
+#             q, k = rope(q), rope(k)
+#         x = self.attn(q, k, v)
+#         x = x.reshape(B, L, C)
+#         x = self.proj(x)
+#         return x
 
 
 """MLP layer"""
@@ -176,7 +176,7 @@ class DiTBlock(nn.Module):
             num_heads=num_heads,
             qkv_bias=True,
             qk_norm=block_kwargs.get("qk_norm", False),
-            attn_func=block_kwargs.get("attn_func", "base"),
+            # attn_func=block_kwargs.get("attn_func", "base"),
         )
         self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         mlp_hidden_dim = int(hidden_size * mlp_ratio)

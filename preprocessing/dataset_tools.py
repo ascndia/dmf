@@ -23,7 +23,7 @@ import PIL.Image
 import torch
 from tqdm import tqdm
 
-from encoders import StabilityVAEEncoder
+from encoders import StabilityVAEEncoder, AutoencoderDCEncoder
 
 #----------------------------------------------------------------------------
 
@@ -376,12 +376,14 @@ def convert(
 #----------------------------------------------------------------------------
 
 @cmdline.command()
-@click.option('--model-url',  help='VAE encoder model', metavar='URL',                  type=str, default='stabilityai/sd-vae-ft-mse', show_default=True)
+@click.option('--ae-type',    help='Type of autoencoder to use', metavar='TYPE', type=click.Choice(['dcae', 'sdvae']), default='dcae', show_default=True)
+@click.option('--model-url',  help='VAE/AE encoder model (leave empty to use encoder default)', metavar='URL', type=str, default='', show_default=False)
 @click.option('--source',     help='Input directory or archive name', metavar='PATH',   type=str, required=True)
 @click.option('--dest',       help='Output directory or archive name', metavar='PATH',  type=str, required=True)
 @click.option('--max-images', help='Maximum number of images to output', metavar='INT', type=int)
 
 def encode(
+    ae_type: str,
     model_url: str,
     source: str,
     dest: str,
@@ -392,21 +394,76 @@ def encode(
     if dest == '':
         raise click.ClickException('--dest output filename or directory must not be an empty string')
 
-    vae = StabilityVAEEncoder(vae_name=model_url, batch_size=1)
+    # Instantiate the requested encoder. If --model-url is empty, the
+    # encoder class will use its own default model name.
+    if ae_type == 'dcae':
+        if model_url:
+            vae = AutoencoderDCEncoder(vae_name=model_url)
+        else:
+            vae = AutoencoderDCEncoder()
+    else:  # 'sdvae'
+        if model_url:
+            vae = StabilityVAEEncoder(vae_name=model_url)
+        else:
+            vae = StabilityVAEEncoder()
     num_files, input_iter = open_dataset(source, max_images=max_images)
     archive_root_dir, save_bytes, close_dest = open_dest(dest)
     labels = []
 
-    for idx, image in tqdm(enumerate(input_iter), total=num_files):
-        img_tensor = torch.tensor(image.img).to('cuda').permute(2, 0, 1).unsqueeze(0)
-        mean_std = vae.encode_pixels(img_tensor)[0].cpu()
-        idx_str = f'{idx:08d}'
-        archive_fname = f'{idx_str[:5]}/img-mean-std-{idx_str}.npy'
+    # Process images in batches to reduce CPU overhead and increase GPU utilization.
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    # Prefer encoder's batch_size if provided; if it's 1 (common default here), bump to a practical value.
+    batch_size = getattr(vae, 'batch_size', 8) or 8
+    if batch_size == 1:
+        batch_size = 8
 
-        f = io.BytesIO()
-        np.save(f, mean_std)
-        save_bytes(os.path.join(archive_root_dir, archive_fname), f.getvalue())
-        labels.append([archive_fname, image.label] if image.label is not None else None)
+    batch_imgs = []
+    batch_labels = []
+    out_idx = 0
+
+    def flush_batch(start_idx, imgs, lbls):
+        if len(imgs) == 0:
+            return start_idx
+
+        # Create a stacked tensor from numpy arrays (N,H,W,C) -> (N,C,H,W)
+        tensors = [torch.from_numpy(arr).permute(2, 0, 1) for arr in imgs]
+        batch_tensor = torch.stack(tensors)
+
+        # If using CUDA, pin memory and do non-blocking transfer.
+        try:
+            if device == 'cuda':
+                batch_tensor = batch_tensor.pin_memory()
+        except Exception:
+            pass
+
+        batch_tensor = batch_tensor.to(device, non_blocking=True)
+
+        # Encode and move results to CPU
+        with torch.no_grad():
+            mean_std_batch = vae.encode_pixels(batch_tensor).cpu()
+
+        for i, mean_std in enumerate(mean_std_batch):
+            idx_str = f'{start_idx + i:08d}'
+            archive_fname = f'{idx_str[:5]}/img-mean-std-{idx_str}.npy'
+            f = io.BytesIO()
+            np.save(f, mean_std)
+            save_bytes(os.path.join(archive_root_dir, archive_fname), f.getvalue())
+            labels.append([archive_fname, lbls[i]] if lbls[i] is not None else None)
+
+        return start_idx + len(imgs)
+
+    for _, image in tqdm(enumerate(input_iter), total=num_files):
+        batch_imgs.append(image.img)
+        batch_labels.append(image.label)
+
+        if len(batch_imgs) >= batch_size:
+            out_idx = flush_batch(out_idx, batch_imgs, batch_labels)
+            batch_imgs = []
+            batch_labels = []
+
+    # Flush any remaining images
+    if len(batch_imgs) > 0:
+        out_idx = flush_batch(out_idx, batch_imgs, batch_labels)
 
     metadata = {'labels': labels if all(x is not None for x in labels) else None}
     save_bytes(os.path.join(archive_root_dir, 'dataset.json'), json.dumps(metadata))
